@@ -12,7 +12,7 @@ import {
   doc,
   getDoc,
   serverTimestamp,
-  setDoc
+  runTransaction
 } from 'https://www.gstatic.com/firebasejs/13.1.0/firebase-firestore.js';
 
 /** Legacy/guest localStorage key; kept for schema compatibility. */
@@ -20,6 +20,7 @@ export const STORE = 'dcl.v2';
 
 const CLOUD_SCHEMA_VERSION = 1;
 const CLOUD_DEBOUNCE_MS = 650;
+const MAX_LEARNING_EVENTS = 5000;
 const accountStore = uid => `${STORE}.user.${uid}`;
 const cloudDoc = uid => doc(db, 'users', uid, 'progress', 'overview');
 
@@ -141,6 +142,14 @@ function mergeProgress(localValue, cloudValue, localTime = 0, cloudTime = 0) {
     else if (b === undefined) stats[key] = a;
   }
 
+  const eventById = new Map();
+  for (const event of [...(cloud.notes.learningEvents || []), ...(local.notes.learningEvents || [])]) {
+    if (event && event.id) eventById.set(event.id, event);
+  }
+  const learningEvents = [...eventById.values()]
+    .sort((a, b) => (Number(b.timestamp) || 0) - (Number(a.timestamp) || 0))
+    .slice(0, MAX_LEARNING_EVENTS);
+
   return normaliseProgress({
     ...newer,
     visited: mergeTimestampMaps(local.visited, cloud.visited),
@@ -148,7 +157,7 @@ function mergeProgress(localValue, cloudValue, localTime = 0, cloudTime = 0) {
     ach: mergeTimestampMaps(local.ach, cloud.ach),
     runs,
     stats,
-    notes: { ...older.notes, ...newer.notes },
+    notes: { ...older.notes, ...newer.notes, learningEvents },
     tut: { ...older.tut, ...newer.tut },
     theme: newer.theme,
     last: newer.last || older.last || '',
@@ -279,12 +288,36 @@ export async function flushProgressSync() {
 
   const write = async () => {
     if (activeUid !== uid || activationToken !== token || !cloudReady) return false;
-    await setDoc(cloudDoc(uid), {
-      schemaVersion: CLOUD_SCHEMA_VERSION,
-      clientUpdatedAt,
-      updatedAt: serverTimestamp(),
-      progress,
+    // Merge against the latest cloud snapshot inside a Firestore transaction. This prevents
+    // a device with an older cached snapshot from replacing events uploaded by another device.
+    const ref = cloudDoc(uid);
+    let mergedProgress = progress;
+    let mergedClientTime = clientUpdatedAt;
+    await runTransaction(db, async transaction => {
+      const latest = await transaction.get(ref);
+      const cloudData = latest.exists() ? latest.data() : null;
+      const cloudProgress = cloudData?.progress
+        ? normaliseProgress(cloudData.progress)
+        : fresh();
+      const cloudTime = Number(cloudData?.clientUpdatedAt) || 0;
+      mergedProgress = mergeProgress(progress, cloudProgress, clientUpdatedAt, cloudTime);
+      mergedClientTime = Math.max(clientUpdatedAt, cloudTime);
+      transaction.set(ref, {
+        schemaVersion: CLOUD_SCHEMA_VERSION,
+        clientUpdatedAt: mergedClientTime,
+        updatedAt: serverTimestamp(),
+        progress: mergedProgress,
+      });
     });
+    if (activeUid === uid && activationToken === token) {
+      const inMemoryEventIds = new Set((P.notes?.learningEvents || []).map(event => event?.id).filter(Boolean));
+      const committedEventIds = new Set((mergedProgress.notes?.learningEvents || []).map(event => event?.id).filter(Boolean));
+      // Preserve events recorded while the transaction was in flight, then queue another flush.
+      P = mergeProgress(P, mergedProgress, Date.now(), mergedClientTime);
+      persistLocal(P, uid, Math.max(Date.now(), mergedClientTime));
+      const hasUncommittedEvents = [...inMemoryEventIds].some(id => !committedEventIds.has(id));
+      if (hasUncommittedEvents) scheduleCloudSync();
+    }
     return true;
   };
 
